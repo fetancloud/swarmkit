@@ -88,6 +88,7 @@ func (tm *taskManager) run(ctx context.Context) {
 		errs     = make(chan error)
 		shutdown = tm.shutdown
 		updated  bool // true if the task was updated.
+		retry    <-chan time.Time
 	)
 
 	defer func() {
@@ -111,6 +112,7 @@ func (tm *taskManager) run(ctx context.Context) {
 			default:
 			}
 
+			retry = nil // this run replaces it
 			opctx, cancel = context.WithCancel(ctx)
 
 			// Several variables need to be snapshotted for the closure below.
@@ -169,9 +171,7 @@ func (tm *taskManager) run(ctx context.Context) {
 				// TODO(stevvooe): Add exponential backoff with random jitter
 				// here. For now, this backoff is enough to keep the task
 				// manager from running away with the CPU.
-				time.AfterFunc(time.Second, func() {
-					errs <- nil // repump this branch, with no err
-				})
+				retry = time.After(time.Second)
 				continue
 			case nil, context.Canceled, context.DeadlineExceeded:
 				// no log in this case
@@ -179,6 +179,12 @@ func (tm *taskManager) run(ctx context.Context) {
 				log.G(ctx).WithError(err).Error("task operation failed")
 			}
 
+			select {
+			case run <- struct{}{}:
+			default:
+			}
+		case <-retry:
+			retry = nil
 			select {
 			case run <- struct{}{}:
 			default:

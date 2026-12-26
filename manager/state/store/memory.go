@@ -985,7 +985,11 @@ func WatchFrom(store *MemoryStore, version *api.Version, specifiers ...api.Event
 			case <-stop:
 				return
 			case e := <-watch:
-				ch <- e
+				select {
+				case ch <- e:
+				case <-stop:
+					return
+				}
 			}
 		}
 	}()
