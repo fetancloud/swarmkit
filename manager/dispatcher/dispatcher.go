@@ -39,12 +39,12 @@ const (
 
 	// maxBatchInterval needs to strike a balance between keeping
 	// latency low, and realizing opportunities to combine many writes
-	// into a single transaction. A fraction of a second feels about
-	// right.
-	maxBatchInterval = 100 * time.Millisecond
+	// into a single transaction.
+	maxBatchInterval = 10 * time.Millisecond
 
 	modificationBatchLimit = 100
-	batchingWaitTime       = 100 * time.Millisecond
+	// batchingWaitTime counts from the first change of a batch.
+	batchingWaitTime = 5 * time.Millisecond
 
 	// defaultNodeDownPeriod specifies the default time period we
 	// wait before moving tasks assigned to down nodes to ORPHANED
@@ -976,9 +976,7 @@ func (d *Dispatcher) Tasks(r *api.TasksRequest, stream api.Dispatcher_TasksServe
 					delete(tasksMap, v.Task.ID)
 					modificationCnt++
 				}
-				if batchingTimer != nil {
-					batchingTimer.Reset(batchingWaitTime)
-				} else {
+				if batchingTimer == nil {
 					batchingTimer = time.NewTimer(batchingWaitTime)
 					batchingTimeout = batchingTimer.C
 				}
@@ -1124,9 +1122,7 @@ func (d *Dispatcher) Assignments(r *api.AssignmentsRequest, stream api.Dispatche
 		oneModification := func() {
 			modificationCnt++
 
-			if batchingTimer != nil {
-				batchingTimer.Reset(batchingWaitTime)
-			} else {
+			if batchingTimer == nil {
 				batchingTimer = time.NewTimer(batchingWaitTime)
 				batchingTimeout = batchingTimer.C
 			}

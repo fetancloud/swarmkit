@@ -146,18 +146,11 @@ func (s *Scheduler) Run(pctx context.Context) error {
 	// Queue all unassigned tasks before processing changes.
 	s.tick(ctx)
 
-	const (
-		// commitDebounceGap is the amount of time to wait between
-		// commit events to debounce them.
-		commitDebounceGap = 50 * time.Millisecond
-		// maxLatency is a time limit on the debouncing.
-		maxLatency = time.Second
-	)
-	var (
-		debouncingStarted     time.Time
-		commitDebounceTimer   *time.Timer
-		commitDebounceTimeout <-chan time.Time
-	)
+	// commitWindow is how long to collect commits before a pass. It grows with
+	// the time a pass takes, so that many pending tasks can't keep it busy.
+	const minCommitWindow, maxCommitWindow = 5 * time.Millisecond, time.Second
+	commitWindow := minCommitWindow
+	var commitTimeout <-chan time.Time
 
 	tickRequired := false
 
@@ -212,25 +205,15 @@ func (s *Scheduler) Run(pctx context.Context) error {
 					tickRequired = true
 				}
 			case state.EventCommit:
-				if commitDebounceTimer != nil {
-					if time.Since(debouncingStarted) > maxLatency {
-						commitDebounceTimer.Stop()
-						commitDebounceTimer = nil
-						commitDebounceTimeout = nil
-						schedule()
-					} else {
-						commitDebounceTimer.Reset(commitDebounceGap)
-					}
-				} else {
-					commitDebounceTimer = time.NewTimer(commitDebounceGap)
-					commitDebounceTimeout = commitDebounceTimer.C
-					debouncingStarted = time.Now()
+				if commitTimeout == nil {
+					commitTimeout = time.After(commitWindow)
 				}
 			}
-		case <-commitDebounceTimeout:
+		case <-commitTimeout:
+			commitTimeout = nil
+			started := time.Now()
 			schedule()
-			commitDebounceTimer = nil
-			commitDebounceTimeout = nil
+			commitWindow = min(max(minCommitWindow, time.Since(started)), maxCommitWindow)
 		case <-s.stopChan:
 			return nil
 		}
