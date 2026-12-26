@@ -32,6 +32,8 @@ type NodeInfo struct {
 	ActiveTasksCountByService map[string]int
 	AvailableResources        *api.Resources
 	usedHostPorts             map[hostPortSpec]struct{}
+	load                      *NodeLoad            // nil if unknown
+	starting                  map[string]time.Time // tasks whose memory the load does not include yet
 
 	// recentFailures is a map from service ID/version to the timestamps of
 	// the most recent failures the node has experienced from replicas of
@@ -50,6 +52,7 @@ func newNodeInfo(n *api.Node, tasks map[string]*api.Task, availableResources api
 		ActiveTasksCountByService: make(map[string]int),
 		AvailableResources:        availableResources.Copy(),
 		usedHostPorts:             make(map[hostPortSpec]struct{}),
+		starting:                  make(map[string]time.Time),
 		recentFailures:            make(map[versionedService][]time.Time),
 		lastCleanup:               time.Now(),
 	}
@@ -70,6 +73,7 @@ func (nodeInfo *NodeInfo) removeTask(t *api.Task) bool {
 	}
 
 	delete(nodeInfo.Tasks, t.ID)
+	delete(nodeInfo.starting, t.ID)
 	if oldTask.DesiredState <= api.TaskStateCompleted {
 		nodeInfo.ActiveTasksCount--
 		nodeInfo.ActiveTasksCountByService[t.ServiceID]--
@@ -123,6 +127,9 @@ func (nodeInfo *NodeInfo) addTask(t *api.Task) bool {
 	}
 
 	nodeInfo.Tasks[t.ID] = t
+	if t.Status.State < api.TaskStateRunning {
+		nodeInfo.starting[t.ID] = time.Now()
+	}
 
 	reservations := taskReservations(t.Spec)
 	resources := nodeInfo.AvailableResources

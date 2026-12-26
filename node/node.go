@@ -29,6 +29,7 @@ import (
 	"github.com/moby/swarmkit/v2/manager"
 	"github.com/moby/swarmkit/v2/manager/allocator/networkallocator"
 	"github.com/moby/swarmkit/v2/manager/encryption"
+	"github.com/moby/swarmkit/v2/manager/scheduler"
 	"github.com/moby/swarmkit/v2/node/plugin"
 	"github.com/moby/swarmkit/v2/remotes"
 	"github.com/moby/swarmkit/v2/xnet"
@@ -72,6 +73,9 @@ func init() {
 
 // Config provides values for a Node.
 type Config struct {
+	// NodeLoad returns the measured load of a node for the scheduler. Optional.
+	NodeLoad func(nodeID string) (scheduler.NodeLoad, bool)
+
 	// Hostname is the name of host for agent instance.
 	Hostname string
 
@@ -1019,6 +1023,7 @@ func (n *Node) runManager(ctx context.Context, securityConfig *ca.SecurityConfig
 		FIPS:             n.config.FIPS,
 		NetworkConfig:    n.config.NetworkConfig,
 		NetworkProvider:  n.config.NetworkProvider,
+		NodeLoad:         n.config.NodeLoad,
 	})
 	if err != nil {
 		return false, err

@@ -42,6 +42,9 @@ type Scheduler struct {
 	pipeline         *Pipeline
 	volumes          *volumeSet
 
+	// NodeLoad returns the measured load of a node. Optional, set before Run.
+	NodeLoad func(nodeID string) (NodeLoad, bool)
+
 	// stopOnce is a sync.Once used to ensure that Stop is idempotent
 	stopOnce sync.Once
 	// stopChan signals to the state machine to stop running
@@ -130,6 +133,13 @@ func (s *Scheduler) Run(pctx context.Context) error {
 	defer close(s.doneChan)
 
 	s.pipeline.AddFilter(&VolumesFilter{vs: s.volumes})
+	var retry <-chan time.Time
+	if s.NodeLoad != nil {
+		s.pipeline.AddFilter(&MemoryFilter{})
+		ticker := time.NewTicker(retryPeriod)
+		defer ticker.Stop()
+		retry = ticker.C
+	}
 
 	updates, cancel, err := store.ViewAndWatch(s.store, s.setupTasksList)
 	if err != nil {
@@ -137,6 +147,8 @@ func (s *Scheduler) Run(pctx context.Context) error {
 		return err
 	}
 	defer cancel()
+
+	s.updateLoads()
 
 	// Validate resource for tasks from preassigned tasks
 	// do this before other tasks because preassigned tasks like
@@ -155,6 +167,10 @@ func (s *Scheduler) Run(pctx context.Context) error {
 	tickRequired := false
 
 	schedule := func() {
+		if !tickRequired && len(s.pendingPreassignedTasks) == 0 {
+			return
+		}
+		s.updateLoads()
 		if len(s.pendingPreassignedTasks) > 0 {
 			s.processPreassignedTasks(ctx)
 		}
@@ -214,6 +230,13 @@ func (s *Scheduler) Run(pctx context.Context) error {
 			started := time.Now()
 			schedule()
 			commitWindow = min(max(minCommitWindow, time.Since(started)), maxCommitWindow)
+		case <-retry:
+			if len(s.unassignedTasks) > 0 {
+				tickRequired = true
+			}
+			if commitTimeout == nil {
+				schedule()
+			}
 		case <-s.stopChan:
 			return nil
 		}
@@ -711,6 +734,10 @@ func (s *Scheduler) scheduleTaskGroup(ctx context.Context, taskGroup map[string]
 		}
 		if tasksByServiceA > tasksByServiceB {
 			return false
+		}
+
+		if busyA, busyB := a.busy(), b.busy(); busyA != busyB {
+			return busyA < busyB
 		}
 
 		// Total number of tasks breaks ties.

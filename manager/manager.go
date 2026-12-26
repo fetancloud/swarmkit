@@ -71,6 +71,9 @@ type RemoteAddrs struct {
 type Config struct {
 	SecurityConfig *ca.SecurityConfig
 
+	// NodeLoad returns the measured load of a node for the scheduler. Optional.
+	NodeLoad func(nodeID string) (scheduler.NodeLoad, bool)
+
 	// RootCAPaths is the path to which new root certs should be save
 	RootCAPaths ca.CertPaths
 
@@ -1017,6 +1020,7 @@ func (m *Manager) becomeLeader(ctx context.Context) {
 	m.jobsOrchestrator = jobs.NewOrchestrator(s)
 	m.taskReaper = taskreaper.New(s)
 	m.scheduler = scheduler.New(s)
+	m.scheduler.NodeLoad = m.config.NodeLoad
 	m.keyManager = keymanager.New(s, keymanager.DefaultConfig())
 	m.roleManager = newRoleManager(s, m.raftNode)
 	m.volumeManager = csi.NewManager(s, m.config.PluginGetter)
