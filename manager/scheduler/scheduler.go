@@ -683,7 +683,7 @@ func (s *Scheduler) taskFitNode(_ context.Context, t *api.Task, nodeID string) *
 	}
 	s.allTasks[t.ID] = &newT
 
-	if nodeInfo.addTask(&newT) {
+	if nodeInfo.assignTask(&newT) {
 		s.nodeSet.updateNode(nodeInfo)
 	}
 	return &newT
@@ -884,7 +884,7 @@ func (s *Scheduler) scheduleNTasksOnNodes(ctx context.Context, n int, taskGroup 
 		// re-process nodes, allowing us to remove nodes which no longer meet
 		// resource constraints.
 		nodeInfo, err := s.nodeSet.nodeInfo(node.ID)
-		if err == nil && nodeInfo.addTask(&newT) {
+		if err == nil && nodeInfo.assignTask(&newT) {
 			s.nodeSet.updateNode(nodeInfo)
 			nodes[nodeIter%nodeCount] = nodeInfo
 		}

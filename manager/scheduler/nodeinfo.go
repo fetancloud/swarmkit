@@ -130,11 +130,7 @@ func (nodeInfo *NodeInfo) addTask(t *api.Task) bool {
 	resources.MemoryBytes -= reservations.MemoryBytes
 	resources.NanoCPUs -= reservations.NanoCPUs
 
-	// minimum size required
-	t.AssignedGenericResources = make([]*api.GenericResource, 0, len(resources.Generic))
-	taskAssigned := &t.AssignedGenericResources
-
-	genericresource.Claim(&resources.Generic, taskAssigned, reservations.Generic)
+	genericresource.ConsumeNodeResources(&resources.Generic, t.AssignedGenericResources)
 
 	if t.Endpoint != nil {
 		for _, port := range t.Endpoint.Ports {
@@ -150,6 +146,17 @@ func (nodeInfo *NodeInfo) addTask(t *api.Task) bool {
 		nodeInfo.ActiveTasksCountByService[t.ServiceID]++
 	}
 
+	return true
+}
+
+// assignTask adds a task that has just been scheduled to the node, and gives it
+// the generic resources it reserves. t must not be shared with the store.
+func (nodeInfo *NodeInfo) assignTask(t *api.Task) bool {
+	t.AssignedGenericResources = nil
+	if !nodeInfo.addTask(t) {
+		return false
+	}
+	genericresource.Claim(&nodeInfo.AvailableResources.Generic, &t.AssignedGenericResources, taskReservations(t.Spec).Generic)
 	return true
 }
 

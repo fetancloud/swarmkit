@@ -214,6 +214,12 @@ func (r *Orchestrator) setTasksDesiredState(ctx context.Context, batch *store.Ba
 	for _, slot := range slots {
 		for _, t := range slot {
 			err := batch.Update(func(tx store.Tx) error {
+				// The agent may have reported since the slot was read, and
+				// nothing would repeat an update that is out of sequence.
+				t := store.GetTask(tx, t.ID)
+				if t == nil {
+					return nil
+				}
 				// time travel is not allowed. if the current desired state is
 				// above the one we're trying to go to we can't go backwards.
 				// we have nothing to do and we should skip to the next task

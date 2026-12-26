@@ -99,6 +99,30 @@ func TestRemoveTask(t *testing.T) {
 	assert.Equal(t, int64(6), apples[0].GetDiscreteResourceSpec().Value)
 }
 
+func TestAddTaskKeepsAssignedResources(t *testing.T) {
+	resources := &api.Resources{Generic: genericresource.NewSet("gpu", "a", "b")}
+	node := &api.Node{ID: "node", Description: &api.NodeDescription{Resources: resources}}
+	spec := api.TaskSpec{Resources: &api.ResourceRequirements{Reservations: &api.Resources{
+		Generic: []*api.GenericResource{genericresource.NewDiscrete("gpu", 1)},
+	}}}
+	running := &api.Task{ID: "running", Spec: spec, AssignedGenericResources: genericresource.NewSet("gpu", "b")}
+	stored := running.Copy()
+
+	rebuilt := newNodeInfo(node, map[string]*api.Task{running.ID: running}, *resources)
+	updated := newNodeInfo(node, nil, *resources)
+	assert.True(t, updated.addTask(running))
+
+	for _, nodeInfo := range []NodeInfo{rebuilt, updated} {
+		assert.Equal(t, stored, running)
+		assert.Equal(t, genericresource.NewSet("gpu", "a"), nodeInfo.AvailableResources.Generic)
+
+		assigned := &api.Task{ID: "new", Spec: spec}
+		assert.True(t, nodeInfo.assignTask(assigned))
+		assert.Equal(t, genericresource.NewSet("gpu", "a"), assigned.AssignedGenericResources)
+		assert.Empty(t, nodeInfo.AvailableResources.Generic)
+	}
+}
+
 func TestAddTask(t *testing.T) {
 	node := &api.Node{}
 
@@ -146,7 +170,7 @@ func TestAddTask(t *testing.T) {
 	assert.False(t, nodeInfo.addTask(task1))
 
 	// add task with ID non-existing
-	assert.True(t, nodeInfo.addTask(task3))
+	assert.True(t, nodeInfo.assignTask(task3))
 
 	// add again
 	assert.False(t, nodeInfo.addTask(task3))
