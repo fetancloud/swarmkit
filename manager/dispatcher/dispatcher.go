@@ -112,6 +112,16 @@ type nodeUpdate struct {
 	description *api.NodeDescription
 }
 
+// nodeUpdatesResult tells those who wait for a batch of node updates how it went.
+type nodeUpdatesResult struct {
+	done chan struct{}    // closed once errs is complete
+	errs map[string]error // indexed by node ID
+}
+
+func newNodeUpdatesResult() *nodeUpdatesResult {
+	return &nodeUpdatesResult{done: make(chan struct{}), errs: make(map[string]error)}
+}
+
 // clusterUpdate is an object that stores an update to the cluster that should trigger
 // a new session message.  These are pointers to indicate the difference between
 // "there is no update" and "update this to nil"
@@ -150,7 +160,9 @@ type Dispatcher struct {
 	taskUpdates     map[string]*api.TaskStatus // indexed by task ID
 	taskUpdatesLock sync.Mutex
 
-	nodeUpdates     map[string]nodeUpdate // indexed by node ID
+	nodeUpdates       map[string]nodeUpdate // indexed by node ID
+	nodeUpdatesResult *nodeUpdatesResult    // of the current nodeUpdates
+	// nodeUpdatesLock also keeps nodes and downNodes in step with nodeUpdates.
 	nodeUpdatesLock sync.Mutex
 
 	// unpublishedVolumes keeps track of Volumes that Nodes have reported as
@@ -162,10 +174,6 @@ type Dispatcher struct {
 	downNodes *nodeStore
 
 	processUpdatesTrigger chan struct{}
-
-	// for waiting for the next task/node batch update
-	processUpdatesLock sync.Mutex
-	processUpdatesCond *sync.Cond
 }
 
 // New returns Dispatcher with cluster interface(usually raft.Node).
@@ -174,8 +182,6 @@ func New() *Dispatcher {
 		downNodes:             newNodeStore(defaultNodeDownPeriod, 0, 1, 0),
 		processUpdatesTrigger: make(chan struct{}, 1),
 	}
-
-	d.processUpdatesCond = sync.NewCond(&d.processUpdatesLock)
 
 	return d
 }
@@ -226,6 +232,7 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 
 	d.nodeUpdatesLock.Lock()
 	d.nodeUpdates = make(map[string]nodeUpdate)
+	d.nodeUpdatesResult = newNodeUpdatesResult()
 	d.nodeUpdatesLock.Unlock()
 
 	d.unpublishedVolumesLock.Lock()
@@ -353,46 +360,15 @@ func (d *Dispatcher) Stop() error {
 	d.cancel()
 	d.mu.Unlock()
 
-	d.processUpdatesLock.Lock()
-	// when we called d.cancel(), there may be routines, servicing RPC calls to
-	// the (*Dispatcher).Session endpoint, currently waiting at
-	// d.processUpdatesCond.Wait() inside of (*Dispatcher).markNodeReady().
-	//
-	// these routines are typically woken by a call to
-	// d.processUpdatesCond.Broadcast() at the end of
-	// (*Dispatcher).processUpdates() as part of the main Run loop. However,
-	// when d.cancel() is called, the main Run loop is stopped, and there are
-	// no more opportunties for processUpdates to be called. Any calls to
-	// Session would be stuck waiting on a call to Broadcast that will never
-	// come.
-	//
-	// Further, because the rpcRW write lock cannot be obtained until every RPC
-	// has exited and released its read lock, then Stop would be stuck forever.
-	//
-	// To avoid this case, we acquire the processUpdatesLock (so that no new
-	// waits can start) and then do a Broadcast to wake all of the waiting
-	// routines. Further, if any routines are waiting in markNodeReady to
-	// acquire this lock, but not yet waiting, those routines will check the
-	// context cancelation, see the context is canceled, and exit before doing
-	// the Wait.
-	//
-	// This call to Broadcast must occur here. If we called Broadcast before
-	// context cancelation, then some new routines could enter the wait. If we
-	// call Broadcast after attempting to acquire the rpcRW lock, we will be
-	// deadlocked. If we do this Broadcast without obtaining this lock (as is
-	// done in the processUpdates method), then it would be possible for that
-	// broadcast to come after the context cancelation check in markNodeReady,
-	// but before the call to Wait.
-	d.processUpdatesCond.Broadcast()
-	d.processUpdatesLock.Unlock()
-
 	// The active nodes list can be cleaned out only when all
 	// existing RPCs have finished.
 	// RPCs that start after rpcRW.Unlock() should find the context
 	// cancelled and should fail organically.
 	d.rpcRW.Lock()
+	d.nodeUpdatesLock.Lock()
 	d.nodes.Clean()
 	d.downNodes.Clean()
+	d.nodeUpdatesLock.Unlock()
 	d.rpcRW.Unlock()
 
 	d.clusterUpdateQueue.Close()
@@ -438,18 +414,8 @@ func (d *Dispatcher) markNodesUnknown(ctx context.Context) error {
 				}
 				// do not try to resurrect down nodes
 				if node.Status.State == api.NodeStatus_DOWN {
-					nodeCopy := node
-					expireFunc := func() {
-						log.Infof("moving tasks to orphaned state for node: %s", nodeCopy.ID)
-						if err := d.moveTasksToOrphaned(nodeCopy.ID); err != nil {
-							log.WithError(err).Errorf(`failed to move all tasks for node %s to "ORPHANED" state`, node.ID)
-						}
-
-						d.downNodes.Delete(nodeCopy.ID)
-					}
-
 					log.Infof(`node %s was found to be down when marking unknown on dispatcher start`, node.ID)
-					d.downNodes.Add(nodeCopy, expireFunc)
+					d.downNodes.Add(node, d.orphanTasks)
 					return nil
 				}
 
@@ -458,10 +424,10 @@ func (d *Dispatcher) markNodesUnknown(ctx context.Context) error {
 
 				nodeID := node.ID
 
-				expireFunc := func() {
+				expireFunc := func(rn *registeredNode) {
 					log := log.WithField("node", nodeID)
 					log.Infof(`heartbeat expiration for node %s in state "unknown"`, nodeID)
-					if err := d.markNodeNotReady(nodeID, api.NodeStatus_DOWN, `heartbeat failure for node in "unknown" state`); err != nil {
+					if err := d.markNodeNotReady(rn, api.NodeStatus_DOWN, `heartbeat failure for node in "unknown" state`); err != nil {
 						log.WithError(err).Error(`failed deregistering node after heartbeat expiration for node in "unknown" state`)
 					}
 				}
@@ -496,9 +462,15 @@ func (d *Dispatcher) isRunning() bool {
 
 // markNodeReady updates the description of a node, updates its address, and sets status to READY
 // this is used during registration when a new node description is provided
-// and during node updates when the node description changes
-func (d *Dispatcher) markNodeReady(ctx context.Context, nodeID string, description *api.NodeDescription, addr string) error {
+// and during node updates when the node description changes. It returns once that is
+// in the store, or an error if it isn't, or if rn is no longer registered.
+func (d *Dispatcher) markNodeReady(ctx context.Context, rn *registeredNode, description *api.NodeDescription, addr string) error {
+	nodeID := rn.Node.ID
 	d.nodeUpdatesLock.Lock()
+	if !d.nodes.isCurrent(rn) {
+		d.nodeUpdatesLock.Unlock()
+		return status.Error(codes.NotFound, ErrNodeNotRegistered.Error())
+	}
 	d.nodeUpdates[nodeID] = nodeUpdate{
 		status: &api.NodeStatus{
 			State: api.NodeStatus_READY,
@@ -507,11 +479,8 @@ func (d *Dispatcher) markNodeReady(ctx context.Context, nodeID string, descripti
 		description: description,
 	}
 	numUpdates := len(d.nodeUpdates)
+	result := d.nodeUpdatesResult
 	d.nodeUpdatesLock.Unlock()
-
-	// Node is marked ready. Remove the node from down nodes if it
-	// is there.
-	d.downNodes.Delete(nodeID)
 
 	if numUpdates >= maxBatchItems {
 		select {
@@ -523,16 +492,23 @@ func (d *Dispatcher) markNodeReady(ctx context.Context, nodeID string, descripti
 	}
 
 	// Wait until the node update batch happens before unblocking register.
-	d.processUpdatesLock.Lock()
-	defer d.processUpdatesLock.Unlock()
-
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	default:
+	case <-result.done:
 	}
-	d.processUpdatesCond.Wait()
+	if err := result.errs[nodeID]; err != nil {
+		return err
+	}
 
+	d.nodeUpdatesLock.Lock()
+	defer d.nodeUpdatesLock.Unlock()
+	if !d.nodes.isCurrent(rn) {
+		return status.Error(codes.NotFound, ErrNodeNotRegistered.Error())
+	}
+	// Node is marked ready. Remove the node from down nodes if it
+	// is there.
+	d.downNodes.Delete(nodeID)
 	return nil
 }
 
@@ -576,18 +552,23 @@ func (d *Dispatcher) register(ctx context.Context, nodeID string, description *a
 		logLocal.WithError(err).Debug("failed to get remote node IP")
 	}
 
-	if err := d.markNodeReady(dctx, nodeID, description, addr); err != nil {
-		return "", err
-	}
-
-	expireFunc := func() {
+	expireFunc := func(rn *registeredNode) {
 		log.G(ctx).Debugf("heartbeat expiration for worker %s, setting worker status to NodeStatus_DOWN ", nodeID)
-		if err := d.markNodeNotReady(nodeID, api.NodeStatus_DOWN, "heartbeat failure"); err != nil {
+		if err := d.markNodeNotReady(rn, api.NodeStatus_DOWN, "heartbeat failure"); err != nil {
 			log.G(ctx).WithError(err).Errorf("failed deregistering node after heartbeat expiration")
 		}
 	}
 
+	// This ends the earlier session, so that its expiration can't mark the node down
+	// again. If the node can't be marked ready, nobody learns the new session, which
+	// then expires.
 	rn := d.nodes.Add(node, expireFunc)
+	if err := d.markNodeReady(dctx, rn, description, addr); err != nil {
+		return "", err
+	}
+	if _, err := d.nodes.Heartbeat(nodeID, rn.SessionID); err != nil {
+		return "", err
+	}
 	logLocal.Infof("worker %s was successfully registered", nodeID)
 
 	// NOTE(stevvooe): We need be a little careful with re-registration. The
@@ -727,6 +708,7 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 	var (
 		taskUpdates        map[string]*api.TaskStatus
 		nodeUpdates        map[string]nodeUpdate
+		nodeResult         *nodeUpdatesResult
 		unpublishedVolumes map[string][]string
 	)
 
@@ -741,6 +723,9 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 	if len(d.nodeUpdates) != 0 {
 		nodeUpdates = d.nodeUpdates
 		d.nodeUpdates = make(map[string]nodeUpdate)
+		nodeResult = d.nodeUpdatesResult
+		defer close(nodeResult.done)
+		d.nodeUpdatesResult = newNodeUpdatesResult()
 	}
 	d.nodeUpdatesLock.Unlock()
 
@@ -815,6 +800,7 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 				node := store.GetNode(tx, nodeID)
 				if node == nil {
 					logger.Error("node unavailable")
+					nodeResult.errs[nodeID] = ErrNodeNotFound
 					return nil
 				}
 
@@ -831,13 +817,14 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 
 				if err := store.UpdateNode(tx, node); err != nil {
 					logger.WithError(err).Error("failed to update node status")
+					nodeResult.errs[nodeID] = err
 					return nil
 				}
 				logger.Debug("node status updated")
 				return nil
 			})
 			if err != nil {
-				logr.WithError(err).Error("dispatcher node update transaction failed")
+				return err
 			}
 		}
 
@@ -876,9 +863,11 @@ func (d *Dispatcher) processUpdates(ctx context.Context) {
 	})
 	if err != nil {
 		logr.WithError(err).Error("dispatcher batch failed")
+		// any of the updates may be lost, also those before the error
+		for nodeID := range nodeUpdates {
+			nodeResult.errs[nodeID] = err
+		}
 	}
-
-	d.processUpdatesCond.Broadcast()
 }
 
 // Tasks is a stream of tasks state for node. Each message contains full list
@@ -1235,6 +1224,9 @@ func (d *Dispatcher) moveTasksToOrphaned(nodeID string) error {
 			}
 
 			err := batch.Update(func(tx store.Tx) error {
+				if node := store.GetNode(tx, nodeID); node != nil && node.Status.State == api.NodeStatus_READY {
+					return errors.Errorf("node %s is ready again", nodeID)
+				}
 				return store.UpdateTask(tx, task)
 			})
 			if err != nil {
@@ -1249,9 +1241,28 @@ func (d *Dispatcher) moveTasksToOrphaned(nodeID string) error {
 	return err
 }
 
-// markNodeNotReady sets the node state to some state other than READY
-func (d *Dispatcher) markNodeNotReady(id string, state api.NodeStatus_State, message string) error {
+// orphanTasks gives up on the tasks of a node that has been down for too long. If that
+// fails, it tries again until the node has registered.
+func (d *Dispatcher) orphanTasks(down *registeredNode) {
+	ctx, err := d.isRunningLocked()
+	if err != nil {
+		return
+	}
+	logLocal := log.G(ctx).WithField("node", down.Node.ID)
+	logLocal.Info(`moving tasks of down node to "ORPHANED" state`)
+	if err := d.moveTasksToOrphaned(down.Node.ID); err != nil {
+		logLocal.WithError(err).Error(`failed to move all tasks to "ORPHANED" state`)
+		d.downNodes.retryAfter(down, DefaultHeartBeatPeriod)
+		return
+	}
+	d.downNodes.deleteCurrent(down)
+}
+
+// markNodeNotReady ends a registration, unless a later one has replaced it, and sets
+// the node state to some state other than READY
+func (d *Dispatcher) markNodeNotReady(rn *registeredNode, state api.NodeStatus_State, message string) error {
 	logLocal := log.G(d.ctx).WithField("method", "(*Dispatcher).markNodeNotReady")
+	id := rn.Node.ID
 
 	dctx, err := d.isRunningLocked()
 	if err != nil {
@@ -1271,24 +1282,22 @@ func (d *Dispatcher) markNodeNotReady(id string, state api.NodeStatus_State, mes
 		return err
 	}
 
-	expireFunc := func() {
-		log.G(dctx).Debugf(`worker timed-out %s in "down" state, moving all tasks to "ORPHANED" state`, id)
-		if err := d.moveTasksToOrphaned(id); err != nil {
-			log.G(dctx).WithError(err).Error(`failed to move all tasks to "ORPHANED" state`)
-		}
-
-		d.downNodes.Delete(id)
-	}
-
-	d.downNodes.Add(node, expireFunc)
-	logLocal.Debugf("added node %s to down nodes list", node.ID)
-
 	status := &api.NodeStatus{
 		State:   state,
 		Message: message,
 	}
 
 	d.nodeUpdatesLock.Lock()
+	if dctx.Err() != nil || !d.nodes.deleteCurrent(rn) {
+		d.nodeUpdatesLock.Unlock()
+		return errors.Errorf("node %s is not found in local storage", id)
+	}
+	logLocal.Debugf("deleted node %s from node store", id)
+	// A node that failed to register has been down for longer.
+	if _, err := d.downNodes.Get(id); err != nil {
+		d.downNodes.Add(node, d.orphanTasks)
+		logLocal.Debugf("added node %s to down nodes list", id)
+	}
 	// pluck the description out of nodeUpdates. this protects against a case
 	// where a node is marked ready and a description is added, but then the
 	// node is immediately marked not ready. this preserves that description
@@ -1302,11 +1311,6 @@ func (d *Dispatcher) markNodeNotReady(id string, state api.NodeStatus_State, mes
 		case <-dctx.Done():
 		}
 	}
-
-	if rn := d.nodes.Delete(id); rn == nil {
-		return errors.Errorf("node %s is not found in local storage", id)
-	}
-	logLocal.Debugf("deleted node %s from node store", node.ID)
 
 	return nil
 }
@@ -1374,7 +1378,7 @@ func (d *Dispatcher) Session(r *api.SessionRequest, stream api.Dispatcher_Sessio
 	nodeID := nodeInfo.NodeID
 
 	var sessionID string
-	if _, err := d.nodes.GetWithSession(nodeID, r.SessionID); err != nil {
+	if rn, err := d.nodes.GetWithSession(nodeID, r.SessionID); err != nil {
 		// register the node.
 		sessionID, err = d.register(ctx, nodeID, r.Description)
 		if err != nil {
@@ -1388,7 +1392,7 @@ func (d *Dispatcher) Session(r *api.SessionRequest, stream api.Dispatcher_Sessio
 			log.G(ctx).WithError(err).Debug("failed to get remote node IP")
 		}
 		// update the node description
-		if err := d.markNodeReady(dctx, nodeID, r.Description, addr); err != nil {
+		if err := d.markNodeReady(dctx, rn, r.Description, addr); err != nil {
 			return err
 		}
 	}
@@ -1418,7 +1422,8 @@ func (d *Dispatcher) Session(r *api.SessionRequest, stream api.Dispatcher_Sessio
 		logger.WithError(err).Error("ViewAndWatch Node failed")
 	}
 
-	if _, err = d.nodes.GetWithSession(nodeID, sessionID); err != nil {
+	rn, err := d.nodes.GetWithSession(nodeID, sessionID)
+	if err != nil {
 		return err
 	}
 
@@ -1438,7 +1443,7 @@ func (d *Dispatcher) Session(r *api.SessionRequest, stream api.Dispatcher_Sessio
 	// disconnectNode is a helper forcibly shutdown connection
 	disconnectNode := func() error {
 		logger.Infof("dispatcher session dropped, marking node %s down", nodeID)
-		if err := d.markNodeNotReady(nodeID, api.NodeStatus_DISCONNECTED, "node is currently trying to find new manager"); err != nil {
+		if err := d.markNodeNotReady(rn, api.NodeStatus_DISCONNECTED, "node is currently trying to find new manager"); err != nil {
 			logger.WithError(err).Error("failed to remove node")
 		}
 		// still return an abort if the transport closure was ineffective.

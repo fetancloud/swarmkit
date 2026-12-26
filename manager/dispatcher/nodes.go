@@ -74,14 +74,14 @@ func (s *nodeStore) Len() int {
 	return len(s.nodes)
 }
 
-func (s *nodeStore) AddUnknown(n *api.Node, expireFunc func()) error {
+func (s *nodeStore) AddUnknown(n *api.Node, expireFunc func(*registeredNode)) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rn := &registeredNode{
 		Node: n,
 	}
 	s.nodes[n.ID] = rn
-	rn.Heartbeat = heartbeat.New(s.periodChooser.Choose()*s.gracePeriodMultiplierUnknown, expireFunc)
+	rn.Heartbeat = heartbeat.New(s.periodChooser.Choose()*s.gracePeriodMultiplierUnknown, func() { expireFunc(rn) })
 	return nil
 }
 
@@ -104,7 +104,7 @@ func (s *nodeStore) CheckRateLimit(id string) error {
 }
 
 // Add adds new node and returns it, it replaces existing without notification.
-func (s *nodeStore) Add(n *api.Node, expireFunc func()) *registeredNode {
+func (s *nodeStore) Add(n *api.Node, expireFunc func(*registeredNode)) *registeredNode {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var attempts int
@@ -126,7 +126,7 @@ func (s *nodeStore) Add(n *api.Node, expireFunc func()) *registeredNode {
 		Disconnect: make(chan struct{}),
 	}
 	s.nodes[n.ID] = rn
-	rn.Heartbeat = heartbeat.New(s.periodChooser.Choose()*s.gracePeriodMultiplierNormal, expireFunc)
+	rn.Heartbeat = heartbeat.New(s.periodChooser.Choose()*s.gracePeriodMultiplierNormal, func() { expireFunc(rn) })
 	return rn
 }
 
@@ -174,6 +174,35 @@ func (s *nodeStore) Delete(id string) *registeredNode {
 	}
 	s.mu.Unlock()
 	return node
+}
+
+// isCurrent returns whether no later registration has replaced rn.
+func (s *nodeStore) isCurrent(rn *registeredNode) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.nodes[rn.Node.ID] == rn
+}
+
+// deleteCurrent deletes rn, and returns false if a later registration has replaced it.
+func (s *nodeStore) deleteCurrent(rn *registeredNode) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodes[rn.Node.ID] != rn {
+		return false
+	}
+	delete(s.nodes, rn.Node.ID)
+	rn.Heartbeat.Stop()
+	return true
+}
+
+// retryAfter makes the expired rn expire again, unless it has been deleted.
+func (s *nodeStore) retryAfter(rn *registeredNode, period time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nodes[rn.Node.ID] == rn {
+		rn.Heartbeat.Update(period)
+		rn.Heartbeat.Beat()
+	}
 }
 
 func (s *nodeStore) Disconnect(id string) {

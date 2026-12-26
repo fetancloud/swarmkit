@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/moby/swarmkit/v2/identity"
 	"github.com/moby/swarmkit/v2/manager/drivers"
 	"github.com/moby/swarmkit/v2/manager/state/store"
+	stateutils "github.com/moby/swarmkit/v2/manager/state/testutils"
 	"github.com/moby/swarmkit/v2/node/plugin"
 	"github.com/moby/swarmkit/v2/testutils"
 	digest "github.com/opencontainers/go-digest"
@@ -226,6 +228,204 @@ func TestRegisterTwice(t *testing.T) {
 		assert.NotEqual(t, msg.SessionID, expectedSessionID)
 		stream.CloseSend()
 	}
+}
+
+type hookedProposer struct {
+	stateutils.MockProposer
+	hook atomic.Pointer[func() error]
+}
+
+func (p *hookedProposer) ProposeValue(ctx context.Context, actions []api.StoreAction, cb func()) error {
+	if hook := p.hook.Load(); hook != nil {
+		if err := (*hook)(); err != nil {
+			return err
+		}
+	}
+	return p.MockProposer.ProposeValue(ctx, actions, cb)
+}
+
+// startWithNode runs a dispatcher without a server. Its store has a node, which has a
+// running task, and commits with the returned proposer.
+func startWithNode(t *testing.T, state api.NodeStatus_State, downPeriod time.Duration) (*Dispatcher, *hookedProposer) {
+	proposer := &hookedProposer{}
+	s := store.NewMemoryStore(proposer)
+	t.Cleanup(func() { s.Close() })
+	require.NoError(t, s.Update(func(tx store.Tx) error {
+		require.NoError(t, store.CreateTask(tx, &api.Task{
+			ID:     "task",
+			NodeID: "node",
+			Status: api.TaskStatus{State: api.TaskStateRunning},
+		}))
+		return store.CreateNode(tx, &api.Node{ID: "node", Status: api.NodeStatus{State: state}})
+	}))
+
+	cfg := DefaultConfig()
+	cfg.RateLimitPeriod = 0
+	d := New()
+	d.downNodes = newNodeStore(downPeriod, 0, 1, 0)
+	d.Init(newTestCluster("", s), cfg, nil, nil)
+	go d.Run(context.Background())
+	t.Cleanup(func() { d.Stop() })
+	require.NoError(t, testutils.PollFunc(nil, func() error {
+		_, err := d.isRunningLocked()
+		return err
+	}))
+	return d, proposer
+}
+
+func nodeState(d *Dispatcher) (state api.NodeStatus_State) {
+	d.store.View(func(tx store.ReadTx) {
+		state = store.GetNode(tx, "node").Status.State
+	})
+	return state
+}
+
+func taskState(d *Dispatcher) (state api.TaskState) {
+	d.store.View(func(tx store.ReadTx) {
+		state = store.GetTask(tx, "task").Status.State
+	})
+	return state
+}
+
+func waitUntilOrphaned(t *testing.T, d *Dispatcher) {
+	require.NoError(t, testutils.PollFunc(nil, func() error {
+		if state := taskState(d); state != api.TaskStateOrphaned {
+			return fmt.Errorf("the task is %s", state)
+		}
+		return nil
+	}))
+}
+
+func TestFailedRegistration(t *testing.T) {
+	d, proposer := startWithNode(t, api.NodeStatus_DOWN, time.Second)
+	lost := errors.New("lost leadership")
+	fail := func() error { return lost }
+	proposer.hook.Store(&fail)
+	_, err := d.register(context.Background(), "node", &api.NodeDescription{})
+	require.ErrorIs(t, err, lost)
+	require.Equal(t, api.NodeStatus_DOWN, nodeState(d))
+	proposer.hook.Store(nil)
+
+	// The registration that nobody knows of expires, but the node was down before it.
+	down, err := d.downNodes.Get("node")
+	require.NoError(t, err)
+	rn, err := d.nodes.Get("node")
+	require.NoError(t, err)
+	require.NoError(t, d.markNodeNotReady(rn, api.NodeStatus_DOWN, "heartbeat failure"))
+	still, err := d.downNodes.Get("node")
+	require.NoError(t, err)
+	require.Same(t, down, still)
+
+	waitUntilOrphaned(t, d)
+}
+
+func TestFailedOrphaning(t *testing.T) {
+	d, proposer := startWithNode(t, api.NodeStatus_DOWN, 100*time.Millisecond)
+	tried := make(chan struct{}, 100)
+	fail := func() error {
+		tried <- struct{}{}
+		return errors.New("lost leadership")
+	}
+	proposer.hook.Store(&fail)
+	<-tried
+	proposer.hook.Store(nil)
+	waitUntilOrphaned(t, d)
+}
+
+func TestLateOrphaningKeepsTasks(t *testing.T) {
+	d, _ := startWithNode(t, api.NodeStatus_DOWN, time.Hour)
+	down, err := d.downNodes.Get("node")
+	require.NoError(t, err)
+	_, err = d.register(context.Background(), "node", &api.NodeDescription{})
+	require.NoError(t, err)
+
+	// The period ended just before the registration.
+	d.orphanTasks(down)
+	require.Equal(t, api.TaskStateRunning, taskState(d))
+	require.Zero(t, d.downNodes.Len())
+}
+
+func TestRegisterAfterFailure(t *testing.T) {
+	d, proposer := startWithNode(t, api.NodeStatus_DOWN, time.Hour)
+	fail := func() error { return errors.New("lost leadership") }
+	proposer.hook.Store(&fail)
+	_, err := d.register(context.Background(), "node", &api.NodeDescription{})
+	require.Error(t, err)
+	proposer.hook.Store(nil)
+
+	session, err := d.register(context.Background(), "node", &api.NodeDescription{})
+	require.NoError(t, err)
+	require.Equal(t, api.NodeStatus_READY, nodeState(d))
+	require.Zero(t, d.downNodes.Len())
+	_, err = d.nodes.Heartbeat("node", session)
+	require.NoError(t, err)
+
+	deleted := d.nodes.Add(&api.Node{ID: "deleted"}, func(*registeredNode) {})
+	require.ErrorIs(t, d.markNodeReady(context.Background(), deleted, nil, ""), ErrNodeNotFound)
+}
+
+func TestExpirationDuringRegistration(t *testing.T) {
+	for _, earlier := range []bool{true, false} {
+		t.Run(fmt.Sprintf("earlier=%t", earlier), func(t *testing.T) {
+			d, proposer := startWithNode(t, api.NodeStatus_UNKNOWN, time.Hour)
+			_, err := d.register(context.Background(), "node", &api.NodeDescription{})
+			require.NoError(t, err)
+			expired, err := d.nodes.Get("node")
+			require.NoError(t, err)
+
+			committing, committed := make(chan struct{}), make(chan struct{})
+			commit := sync.OnceFunc(func() { close(committed) })
+			t.Cleanup(commit)
+			var once sync.Once
+			wait := func() error {
+				once.Do(func() { close(committing) })
+				<-committed
+				return nil
+			}
+			proposer.hook.Store(&wait)
+			registered := make(chan error, 1)
+			go func() {
+				_, err := d.register(context.Background(), "node", &api.NodeDescription{})
+				registered <- err
+			}()
+			<-committing
+			if !earlier {
+				expired, err = d.nodes.Get("node")
+				require.NoError(t, err)
+			}
+			notReady := make(chan error, 1)
+			go func() { notReady <- d.markNodeNotReady(expired, api.NodeStatus_DOWN, "heartbeat failure") }()
+			if earlier {
+				require.Error(t, <-notReady)
+				commit()
+				require.NoError(t, <-registered)
+				require.Equal(t, api.NodeStatus_READY, nodeState(d))
+				require.Zero(t, d.downNodes.Len())
+				return
+			}
+			require.NoError(t, <-notReady)
+			commit()
+			require.Error(t, <-registered)
+			require.Equal(t, 1, d.downNodes.Len())
+			require.NoError(t, testutils.PollFunc(nil, func() error {
+				if state := nodeState(d); state != api.NodeStatus_DOWN {
+					return fmt.Errorf("the node is %s", state)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
+func TestExpirationKeepsLaterRegistration(t *testing.T) {
+	s := newNodeStore(time.Hour, 0, 1, 0)
+	node := &api.Node{ID: "node"}
+	first := s.Add(node, func(*registeredNode) {})
+	second := s.Add(node, func(*registeredNode) {})
+	require.False(t, s.deleteCurrent(first))
+	require.True(t, s.isCurrent(second))
+	require.True(t, s.deleteCurrent(second))
+	require.Zero(t, s.Len())
 }
 
 func TestRegisterExceedRateLimit(t *testing.T) {
