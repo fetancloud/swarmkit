@@ -23,6 +23,14 @@ type Executor interface {
 	SetNetworkBootstrapKeys([]*api.EncryptionKey) error
 }
 
+// DescriptionNotifier is implemented by executors that know when their
+// description changes. Without it the agent only polls, every 20 seconds.
+type DescriptionNotifier interface {
+	// DescriptionChanged returns the same channel each time. A value in it
+	// makes the agent call Describe.
+	DescriptionChanged() <-chan struct{}
+}
+
 // SecretsProvider is implemented by objects that can store secrets, typically
 // an executor.
 type SecretsProvider interface {

@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,6 +298,45 @@ func TestSessionRestartedOnNodeDescriptionChange(t *testing.T) {
 	require.Equal(t, "testAgent", gotSession.Description.Hostname)
 	require.Equal(t, newTLSInfo, gotSession.Description.TLSInfo)
 	require.True(t, gotSession.Description.FIPS)
+}
+
+type notifyingExecutor struct {
+	agentutils.TestExecutor
+	changed   chan struct{}
+	described atomic.Int32
+}
+
+func (e *notifyingExecutor) DescriptionChanged() <-chan struct{} {
+	return e.changed
+}
+
+func (e *notifyingExecutor) Describe(ctx context.Context) (*api.NodeDescription, error) {
+	e.described.Add(1)
+	return e.TestExecutor.Describe(ctx)
+}
+
+func TestDescriptionChanged(t *testing.T) {
+	tester := agentTestEnv(t, nil, nil)
+	defer tester.cleanup()
+	executor := &notifyingExecutor{changed: make(chan struct{})}
+	tester.agent.config.Executor = executor
+	tester.agent.nodeUpdatePeriod = time.Hour
+	defer tester.StartAgent(t)()
+
+	before := executor.described.Load()
+	executor.changed <- struct{}{}
+	require.NoError(t, testutils.PollFuncWithTimeout(nil, func() error {
+		if executor.described.Load() == before {
+			return errors.New("not described again")
+		}
+		return nil
+	}, 2*time.Second))
+
+	// a closed channel must not keep the agent busy
+	before = executor.described.Load()
+	close(executor.changed)
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, before, executor.described.Load())
 }
 
 // If the dispatcher returns an error, if it times out, or if it's unreachable, no matter

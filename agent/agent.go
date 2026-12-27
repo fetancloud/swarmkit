@@ -196,6 +196,10 @@ func (a *Agent) run(ctx context.Context) {
 	// nodeUpdateTicker is used to periodically check for updates to node description
 	nodeUpdateTicker := time.NewTicker(a.nodeUpdatePeriod)
 	defer nodeUpdateTicker.Stop()
+	var described <-chan struct{}
+	if n, ok := a.config.Executor.(exec.DescriptionNotifier); ok {
+		described = n.DescriptionChanged()
+	}
 
 	var (
 		backoff       time.Duration
@@ -204,6 +208,7 @@ func (a *Agent) run(ctx context.Context) {
 		ready         = a.ready // first session ready
 		sessionq      chan sessionOperation
 		leaving       = a.leaving
+		redescribe    bool // the description changed while a session was registering
 		subscriptions = map[string]context.CancelFunc{}
 		// subscriptionDone is a channel that allows us to notify ourselves
 		// that a lot subscription should be finished. this channel is
@@ -231,8 +236,10 @@ func (a *Agent) run(ctx context.Context) {
 	updateNode := func() {
 		// skip updating if the registration isn't finished
 		if registered != nil {
+			redescribe = true
 			return
 		}
+		redescribe = false
 		// get the current node description
 		newNodeDescription, err := a.nodeDescriptionWithHostname(ctx, nodeTLSInfo)
 		if err != nil {
@@ -349,6 +356,9 @@ func (a *Agent) run(ctx context.Context) {
 			sessionq = a.sessionq
 			// re-report all task statuses when re-establishing a session
 			go a.worker.Report(ctx, reporter)
+			if redescribe {
+				updateNode()
+			}
 		case err := <-session.errs:
 			// TODO(stevvooe): This may actually block if a session is closed
 			// but no error was sent. This must be the only place
@@ -399,6 +409,12 @@ func (a *Agent) run(ctx context.Context) {
 			}
 		case <-nodeUpdateTicker.C:
 			// periodically check to see whether the node information has changed, and if so, restart the session
+			updateNode()
+		case _, ok := <-described:
+			if !ok {
+				described = nil
+				continue
+			}
 			updateNode()
 		case <-a.stopped:
 			// TODO(stevvooe): Wait on shutdown and cleanup. May need to pump
