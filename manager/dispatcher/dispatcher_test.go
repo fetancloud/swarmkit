@@ -1754,6 +1754,28 @@ func TestTaskUpdate(t *testing.T) {
 
 }
 
+// A node can report a volume that does not exist, or no longer does.
+func TestVolumeUpdateUnknownVolume(t *testing.T) {
+	gd := startDispatcher(t, DefaultConfig())
+	defer gd.Close()
+
+	stream, err := gd.Clients[0].Session(context.Background(), &api.SessionRequest{})
+	assert.NoError(t, err)
+	defer stream.CloseSend()
+	resp, err := stream.Recv()
+	assert.NoError(t, err)
+
+	_, err = gd.Clients[0].UpdateVolumeStatus(context.Background(), &api.UpdateVolumeStatusRequest{
+		SessionID: resp.SessionID,
+		Updates:   []*api.UpdateVolumeStatusRequest_VolumeStatusUpdate{{ID: "unknown", Unpublished: true}},
+	})
+	assert.NoError(t, err)
+
+	gd.dispatcherServer.processUpdates(context.Background())
+	_, err = gd.Clients[0].Heartbeat(context.Background(), &api.HeartbeatRequest{SessionID: resp.SessionID})
+	assert.NoError(t, err)
+}
+
 func TestTaskUpdateNoCert(t *testing.T) {
 	gd := startDispatcher(t, DefaultConfig())
 	defer gd.Close()
